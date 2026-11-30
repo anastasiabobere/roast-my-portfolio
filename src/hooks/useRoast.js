@@ -20,9 +20,9 @@ export function useRoast() {
       const result = await roastPortfolio(portfolioText, roastLevel);
       setRoast(result);
     } catch (err) {
-      if (err.message.includes('401') || err.message.includes('invalid')) {
-        setError('Invalid API key. Check your .env file.');
-      } else if (err.message.includes('429')) {
+      if (err.status === 401) {
+        setError(`API key problem: ${err.message}`);
+      } else if (err.status === 429) {
         setError('Rate limited. Slow down, your portfolio will still be bad in a minute.');
       } else {
         setError(err.message || 'Something went wrong. Even the AI couldn\'t handle this portfolio.');
