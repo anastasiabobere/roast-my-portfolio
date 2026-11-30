@@ -1,9 +1,12 @@
 import React, { useState, useRef } from 'react';
-import * as pdfjsLib from 'pdfjs-dist';
+import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import './RoastForm.css';
 
-// Use local worker to avoid CDN issues
-pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js`;
+// Bundle the worker with the app so its version always matches the library
+pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
+  'pdfjs-dist/legacy/build/pdf.worker.min.mjs',
+  import.meta.url
+).toString();
 
 const LEVELS = [
   { id: 'mild', emoji: '😏', label: 'Mild', desc: 'Friendly nudge' },
@@ -53,7 +56,11 @@ export function RoastForm({ onSubmit, loading }) {
       for (let i = 1; i <= pdf.numPages; i++) {
         const page = await pdf.getPage(i);
         const content = await page.getTextContent();
-        const pageText = content.items.map(item => item.str).join(' ');
+        // pdf.js already emits whitespace items; joining with ' ' splits words
+        // in PDFs (e.g. Figma exports) that place each glyph run separately.
+        const pageText = content.items
+          .map(item => (item.str ?? '') + (item.hasEOL ? '\n' : ''))
+          .join('');
         fullText += pageText + '\n';
       }
 
