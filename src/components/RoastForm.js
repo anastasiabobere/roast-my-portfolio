@@ -1,12 +1,26 @@
 import React, { useState, useRef } from 'react';
-import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import './RoastForm.css';
 
-// Bundle the worker with the app so its version always matches the library
-pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
-  'pdfjs-dist/legacy/build/pdf.worker.min.mjs',
-  import.meta.url
-).toString();
+// pdf.js 5 can't be bundled by create-react-app's webpack (the app crashes on
+// load), so load it from a CDN the first time someone uploads a PDF.
+// Version 5+ is needed: 3.x can't read Figma-exported PDFs.
+const PDFJS_BASE = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@5.4.296/legacy/build';
+let pdfjsPromise = null;
+
+function loadPdfjs() {
+  if (!pdfjsPromise) {
+    pdfjsPromise = import(/* webpackIgnore: true */ `${PDFJS_BASE}/pdf.min.mjs`)
+      .then((lib) => {
+        lib.GlobalWorkerOptions.workerSrc = `${PDFJS_BASE}/pdf.worker.min.mjs`;
+        return lib;
+      })
+      .catch((err) => {
+        pdfjsPromise = null; // allow a retry after a network failure
+        throw err;
+      });
+  }
+  return pdfjsPromise;
+}
 
 const LEVELS = [
   { id: 'mild', emoji: '😏', label: 'Mild', desc: 'Friendly nudge' },
@@ -49,6 +63,7 @@ export function RoastForm({ onSubmit, loading }) {
     setText('');
 
     try {
+      const pdfjsLib = await loadPdfjs();
       const arrayBuffer = await file.arrayBuffer();
       const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
       let fullText = '';
