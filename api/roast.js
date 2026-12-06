@@ -1,5 +1,8 @@
 // Vercel serverless function: runs on the server, so GROQ_API_KEY never reaches the browser.
 const MAX_INPUT_CHARS = 20000;
+// Set GROQ_MODEL in Vercel env vars to switch models without a code change.
+const FALLBACK_MODELS = ['openai/gpt-oss-120b', 'llama-3.3-70b-versatile', 'llama-3.1-8b-instant'];
+const MAX_ATTEMPTS = 4; // keep total time under the serverless timeout
 
 module.exports = async function handler(req, res) {
   if (req.method !== 'POST') {
@@ -51,29 +54,89 @@ SCORE: [X]/10 — [funny one-liner about the score]
 
 Keep each section punchy. Be specific, funny, and actually helpful despite the roasting.`;
 
-  try {
-    const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model: 'openai/gpt-oss-120b',
-        max_tokens: 1000,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: `Here's my portfolio to roast:\n\n${portfolioText}` },
-        ],
-      }),
-    });
+  const messages = [
+    { role: 'system', content: systemPrompt },
+    { role: 'user', content: `Here's my portfolio to roast:\n\n${portfolioText}` },
+  ];
 
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      return res.status(response.status).json({ error: { message: data.error?.message || 'Groq request failed' } });
+  try {
+    const tried = new Set();
+    let lastError = { status: 502, message: 'Groq request failed' };
+
+    // 1) Preferred model + known fallbacks, 2) whatever Groq says is live right now.
+    const attempt = async (model) => {
+      if (!model || tried.has(model) || tried.size >= MAX_ATTEMPTS) return null;
+      tried.add(model);
+      const result = await callGroq(apiKey, model, messages);
+      if (result.ok) return result;
+      lastError = result;
+      // Bad key etc. won't be fixed by switching models: stop right away.
+      if (!isModelProblem(result)) throw result;
+      console.warn(`Groq model "${model}" failed (${result.status}): ${result.message}. Trying another.`);
+      return null;
+    };
+
+    for (const model of preferredModels()) {
+      const ok = await attempt(model);
+      if (ok) return res.status(200).json({ roast: ok.content, model: ok.model });
     }
-    return res.status(200).json({ roast: data.choices?.[0]?.message?.content || '' });
+    for (const model of await discoverModels(apiKey)) {
+      const ok = await attempt(model);
+      if (ok) return res.status(200).json({ roast: ok.content, model: ok.model });
+    }
+
+    return res.status(lastError.status).json({ error: { message: lastError.message } });
   } catch (e) {
+    if (e && e.status) return res.status(e.status).json({ error: { message: e.message } });
     return res.status(502).json({ error: { message: 'Could not reach the Groq API.' } });
   }
 };
+
+function preferredModels() {
+  return [process.env.GROQ_MODEL, ...FALLBACK_MODELS].filter(Boolean);
+}
+
+async function callGroq(apiKey, model, messages) {
+  const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+    body: JSON.stringify({ model, max_tokens: 1000, messages }),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    return {
+      ok: false,
+      status: response.status,
+      code: data.error?.code || '',
+      message: data.error?.message || 'Groq request failed',
+    };
+  }
+  const content = data.choices?.[0]?.message?.content || '';
+  if (!content.trim()) return { ok: false, status: 502, code: 'empty_response', message: 'Model returned an empty response.' };
+  return { ok: true, model, content };
+}
+
+// Errors where a different model could plausibly succeed.
+function isModelProblem({ status, code, message }) {
+  if (status === 401 || status === 403 || status === 413) return false;
+  if (status === 404 || status === 429 || status >= 500) return true;
+  return /model|decommission|not.?found|does not exist|empty_response/i.test(`${code} ${message}`);
+}
+
+// Ask Groq which chat models are currently active (best first: bigger context ≈ bigger model).
+async function discoverModels(apiKey) {
+  try {
+    const response = await fetch('https://api.groq.com/openai/v1/models', {
+      headers: { Authorization: `Bearer ${apiKey}` },
+    });
+    if (!response.ok) return [];
+    const { data = [] } = await response.json();
+    return data
+      .filter((m) => m.active !== false)
+      .filter((m) => !/whisper|tts|guard|embed|vision|orpheus|playai|distil|compound/i.test(m.id))
+      .sort((a, b) => (b.context_window || 0) - (a.context_window || 0))
+      .map((m) => m.id);
+  } catch {
+    return [];
+  }
+}
